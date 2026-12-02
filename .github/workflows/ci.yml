@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+    branches: [main]
+
+jobs:
+  logic-tests:
+    name: pytest (ROS 없이 순수 로직)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -v
+
+  ros2-smoke:
+    name: ROS2 Humble 빌드·실행 점검
+    runs-on: ubuntu-latest
+    container: ros:humble-ros-base
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ros-humble-nav2-msgs python3-pip curl
+          pip3 install fastapi "uvicorn[standard]"
+      - name: Build & smoke test
+        run: bash tests/ros_smoke.sh

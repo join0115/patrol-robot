@@ -1,0 +1,8 @@
+# 순찰 경유지 — [x1, y1, yaw1, x2, y2, yaw2, ...]  (단위: m, rad, map 좌표계)
+# 사용: ros2 launch patrol_robot patrol.launch.py waypoints_file:=<이 파일 경로>
+patrol_node:
+  ros__parameters:
+    waypoints: [0.5, 0.5, 0.0,
+                0.5, -0.5, 0.0,
+                -0.5, -0.5, 0.0,
+                -0.5, 0.5, 0.0]

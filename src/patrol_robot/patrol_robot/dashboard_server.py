@@ -1,14 +1,29 @@
-import rclpy
-from rclpy.node import Node
-from nav_msgs.msg import Odometry
-from geometry_msgs.msg import Twist
-from action_msgs.msg import GoalStatusArray
-import threading
+"""
+웹 대시보드 — /odom, /cmd_vel, /patrol/waypoint 를 구독해 FastAPI WebSocket 으로 브라우저에 전달.
+
+변경 (2026-12 정리)
+  - 순찰 포인트가 항상 0 으로 보이던 문제: 순찰 노드가 발행하는 /patrol/waypoint 구독
+  - HTML 의 "/ 4" 하드코딩 → 실제 경유지 개수 표시, 도착 성공률 카드 추가
+  - 파일 아래쪽에 있던 `import asyncio` 를 위로, 쓰지 않던 import 정리
+  - yaw 계산·상태 판정은 patrol_logic.py 로 분리해 테스트
+"""
+
+import asyncio
 import json
 import math
+import threading
+
+import rclpy
+import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
-import uvicorn
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+from std_msgs.msg import Int32MultiArray
+
+from patrol_robot.patrol_logic import motion_status, quaternion_to_yaw
+from patrol_robot.patrol_node import WAYPOINT_TOPIC
 
 app = FastAPI()
 ros_node = None
@@ -21,7 +36,9 @@ robot_state = {
     "angular_vel": 0.0,
     "status": "대기 중",
     "waypoint": 0,
-    "total_waypoints": 4
+    "total_waypoints": 0,
+    "successes": 0,
+    "attempts": 0,
 }
 
 connected_clients = []
@@ -33,24 +50,28 @@ class DashboardNode(Node):
             Odometry, '/odom', self.odom_callback, 10)
         self.vel_sub = self.create_subscription(
             Twist, '/cmd_vel', self.vel_callback, 10)
+        self.wp_sub = self.create_subscription(
+            Int32MultiArray, WAYPOINT_TOPIC, self.waypoint_callback, 10)
         self.get_logger().info('📊 대시보드 노드 시작!')
 
     def odom_callback(self, msg):
         robot_state["x"] = round(msg.pose.pose.position.x, 3)
         robot_state["y"] = round(msg.pose.pose.position.y, 3)
         q = msg.pose.pose.orientation
-        yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z))
+        yaw = quaternion_to_yaw(q.x, q.y, q.z, q.w)
         robot_state["yaw"] = round(math.degrees(yaw), 1)
 
     def vel_callback(self, msg):
         robot_state["linear_vel"] = round(msg.linear.x, 3)
         robot_state["angular_vel"] = round(msg.angular.z, 3)
-        if abs(msg.linear.x) > 0.01:
-            robot_state["status"] = "이동 중 🚗"
-        elif abs(msg.angular.z) > 0.01:
-            robot_state["status"] = "회전 중 🔄"
-        else:
-            robot_state["status"] = "정지 ⏸"
+        robot_state["status"] = motion_status(msg.linear.x, msg.angular.z)
+
+    def waypoint_callback(self, msg):
+        current, total, successes, attempts = msg.data
+        robot_state["waypoint"] = current
+        robot_state["total_waypoints"] = total
+        robot_state["successes"] = successes
+        robot_state["attempts"] = attempts
 
 HTML = """
 <!DOCTYPE html>
@@ -107,7 +128,11 @@ HTML = """
     </div>
     <div class="card">
       <div class="card-label">순찰 포인트</div>
-      <div class="card-value" id="waypoint">-<span class="card-unit">/ 4</span></div>
+      <div class="card-value" id="waypoint">-<span class="card-unit">/ -</span></div>
+    </div>
+    <div class="card">
+      <div class="card-label">도착 성공률</div>
+      <div class="card-value" id="success">-<span class="card-unit"></span></div>
     </div>
   </div>
   <div class="log-box">
@@ -128,7 +153,9 @@ HTML = """
     document.getElementById('yaw').innerHTML = d.yaw + '<span class="card-unit">°</span>';
     document.getElementById('lin-vel').innerHTML = d.linear_vel + '<span class="card-unit">m/s</span>';
     document.getElementById('ang-vel').innerHTML = d.angular_vel + '<span class="card-unit">rad/s</span>';
-    document.getElementById('waypoint').innerHTML = d.waypoint + '<span class="card-unit">/ 4</span>';
+    document.getElementById('waypoint').innerHTML = d.waypoint + '<span class="card-unit">/ ' + d.total_waypoints + '</span>';
+    const rate = d.attempts ? Math.round(100 * d.successes / d.attempts) + '%' : '-';
+    document.getElementById('success').innerHTML = rate + '<span class="card-unit">' + d.successes + '/' + d.attempts + '</span>';
 
     if (d.status !== lastStatus) {
       const now = new Date().toLocaleTimeString();
@@ -159,7 +186,6 @@ async def websocket_endpoint(websocket: WebSocket):
     except WebSocketDisconnect:
         connected_clients.remove(websocket)
 
-import asyncio
 
 def ros_spin():
     global ros_node
